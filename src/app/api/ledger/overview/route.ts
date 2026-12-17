@@ -5,24 +5,22 @@ import { loadLedger } from '@/lib/ledger/db';
 import { round2 } from '@/lib/ledger/types';
 import { readBooks } from '@/services/cardBooks';
 import { netCost } from '@/services/ownerSheets';
+import { latestExports } from '@/services/latestExports';
 
 /** The home page: what the cards are worth, what's in them, and how the latest shows went. Read-only. */
 export const GET = ledgerRoute(async (_req, ctx) => {
   const ledger = await loadLedger(prisma, ctx.userId);
-  const latest = (kind: string) => prisma.reconcileRun.findFirst({
-    where: { userId: ctx.userId, status: 'APPLIED', kind: { contains: kind } },
-    orderBy: { id: 'desc' }, select: { diff: true },
-  });
-  const [money, books, run, collection] = await Promise.all([
-    netCost(ctx.userId, ledger), readBooks(ctx.userId, undefined, ledger), latest('sold'), latest('collection'),
+  const sold = latestExports(ctx.userId, 'sold');
+  const [money, books, soldFiles, collection] = await Promise.all([
+    netCost(ctx.userId, ledger), readBooks(ctx.userId, undefined, ledger, sold), sold, latestExports(ctx.userId, 'collection'),
   ]);
   const side = (pc: boolean) => {
     const held = ledger.cards.filter((c) => c.status === 'HOLDING' && (c.collection === 'PC') === pc);
     return { n: held.length, cost: round2(held.reduce((s, c) => s + c.costBasis, 0)), value: round2(held.reduce((s, c) => s + (c.currentValue ?? 0), 0)) };
   };
   return {
-    exported: collectionStats((collection?.diff as { files?: Parameters<typeof collectionStats>[0] } | null)?.files ?? []),
-    sold: soldStats((run?.diff as { files?: Parameters<typeof soldStats>[0] } | null)?.files ?? []),
+    exported: collectionStats(collection),
+    sold: soldStats(soldFiles),
     business: side(false), pc: side(true), ladder: money.cardsWorth,
     noValue: ledger.cards.filter((c) => c.status === 'HOLDING' && !c.currentValue).length,
     total: money.total,

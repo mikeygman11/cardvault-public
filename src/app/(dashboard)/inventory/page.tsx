@@ -114,7 +114,7 @@ function InventoryPage() {
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <Kpi label="Cards" value={totals.n.toLocaleString()} />
+        <Kpi label={status === 'holding' ? 'Cards held' : 'Cards'} value={totals.n.toLocaleString()} />
         <Kpi label="Cost basis" value={money(totals.basis)} />
         {status !== 'disposed' && <>
           <Kpi label="Holdings value" value={money(totals.value)} sub={totals.unvalued ? `${totals.unvalued} without a value` : undefined} />
@@ -182,9 +182,7 @@ function InventoryPage() {
       {isLoading ? (
         <LoadingSpinner />
       ) : filtered.length === 0 ? (
-        <p className="py-12 text-center text-slate-500">
-          {previous.length ? 'No matching cards still held in this view.' : 'No cards match these filters.'}
-        </p>
+        !previous.length && <p className="py-6 text-center text-slate-600">No cards match these filters.</p>
       ) : (
         <>
           {/* Desktop table */}

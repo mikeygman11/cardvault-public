@@ -1,6 +1,21 @@
 import { round2 } from './types';
 import type { ClSoldRow } from './cardLadder';
 
+/** Runs arrive newest first. A General-only refresh must retain the last PC export. */
+export function latestByPortfolio(runs: { id: number; summary: unknown }[], kind: 'sold' | 'collection') {
+  const selected = new Map<string, number>();
+  for (const run of runs) {
+    const files = (run.summary as { files?: { kind: string; collection: string }[] } | null)?.files ?? [];
+    for (const f of files) {
+      if (f.kind === kind && (f.collection === 'PC' || f.collection === 'BUSINESS') && !selected.has(f.collection)) {
+        selected.set(f.collection, run.id);
+      }
+    }
+    if (selected.size === 2) break;
+  }
+  return selected;
+}
+
 type Sale = Pick<ClSoldRow, 'soldPrice' | 'costBasis' | 'profit' | 'quantity' | 'dateSold'>;
 
 export function collectionStats(files: { kind: string; rows: { currentValue: number | null }[] }[]) {

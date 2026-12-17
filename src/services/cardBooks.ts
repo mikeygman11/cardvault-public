@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import * as XLSX from 'xlsx';
 import { prisma } from '@/lib/prisma';
 import { showReview } from '@/lib/ledger/showReview';
-import type { ClSoldRow } from '@/lib/ledger/cardLadder';
+import { latestExports } from './latestExports';
 import {
   appShows, BUDGET_COLUMNS, budgetRow, COSTS, GROUPS, looksBackwards, nameLines, showBooks, showCards, spentAndSold, totals, withEdits, yearLines,
   type BookLine, type BooksData, type Edit, type Group,
@@ -60,15 +60,14 @@ export interface Books {
   notInBudget: number;
 }
 
-export async function readBooks(userId: string, want?: string, given?: Ledger): Promise<Books> {
-  const [stored, edits, ledger, carried, run] = await Promise.all([
+export async function readBooks(userId: string, want?: string, given?: Ledger, sold = latestExports(userId, 'sold')): Promise<Books> {
+  const [stored, edits, ledger, carried, files] = await Promise.all([
     prisma.sheetImport.findMany({ where: { userId, kind: 'books' }, orderBy: { id: 'desc' }, take: 12 }),
     readEdits(userId),
     given ?? loadLedger(prisma, userId),
     prisma.showCash.findMany({ where: { userId } }),
-    prisma.reconcileRun.findFirst({ where: { userId, status: 'APPLIED', kind: { contains: 'sold' } }, orderBy: { id: 'desc' }, select: { diff: true } }),
+    sold,
   ]);
-  const files = (run?.diff as { files?: { kind: string; rows: ClSoldRow[] }[] } | null)?.files ?? [];
   const amount = (x: { toString(): string } | null) => (x === null ? null : Number(x));
   const pockets = carried.map((r) => ({ showId: r.showId, start: amount(r.startCash), counted: amount(r.endCash) }));
   // The newest upload for each year.

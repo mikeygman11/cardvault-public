@@ -45,7 +45,7 @@ export default function Portfolio() {
               <strong className={cn('text-2xl tabular-nums', label === 'Profit' && plClass(amount))}>{money(amount)}</strong></div>)}
         </div>
         <p className="text-sm">{sold.sales.toLocaleString()} sales across {sold.cards.toLocaleString()} cards</p>
-        <p className="my-2 text-xs text-slate-600">Latest applied Sold upload. Includes trades recorded as sales. Budget-only entries are separate.</p>
+        <p className="my-2 text-xs text-slate-600">Latest applied Sold file for each portfolio. Includes trades recorded as sales. Budget-only entries are separate.</p>
       </>}
       <Link className="text-sm font-semibold text-brand-700" href="/reconcile">{sold ? 'Update' : 'Upload'} Card Ladder files</Link>
     </section>
