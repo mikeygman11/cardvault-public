@@ -1,0 +1,635 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_DATABASE_URL")
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String?
+  password      String
+  walletBalance Decimal  @default(0) @db.Decimal(12, 2)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  portfolio    PortfolioEntry[]
+  watchlists   Watchlist[]
+  trades       SimulatedTrade[]
+  transactions Transaction[]
+  walletTxns   WalletTransaction[]
+  alerts       Alert[]
+
+  inventoryCards  InventoryCard[]
+  disposals       Disposal[]
+  expenses        Expense[]
+  shows           Show[]
+  activityLogs    ActivityLog[]
+  valueSnapshots  ValueSnapshot[]
+  reconcileRuns   ReconcileRun[]
+  sheetSync       SheetSyncState?
+  ledgerTrades    Trade[]
+}
+
+// ── Collection / business ledger (ported from card_pl — see docs/DECISIONS.md) ──
+// Calendar dates are @db.Date and handled as 'YYYY-MM-DD' strings in the
+// service layer (same as card_pl), so timezone shifts can't move a sale into
+// another month or tax quarter.
+
+enum CollectionKind {
+  PC        // personal collection (keepers)
+  BUSINESS  // flip inventory
+}
+
+enum CardStatus {
+  HOLDING
+  SOLD
+  TRADED
+}
+
+enum AcquisitionType {
+  PURCHASE
+  TRADE_IN
+}
+
+enum DisposalType {
+  SALE
+  TRADE
+}
+
+enum TaxRemitter {
+  PLATFORM
+  ME
+}
+
+model InventoryCard {
+  // Int ids so card_pl's "#1234" numbers carry over unchanged.
+  id              Int             @id @default(autoincrement())
+  userId          String
+  cardName        String
+  subject         String?
+  year            String?
+  setName         String?
+  variation       String?
+  number          String?
+  category        String?
+  condition       String?
+  quantity        Int             @default(1)
+  dateAcquired    DateTime?       @db.Date
+  acquisitionType AcquisitionType @default(PURCHASE)
+  costBasis       Decimal         @default(0) @db.Decimal(12, 2) // total for the whole lot, not per unit
+  currentValue    Decimal?        @db.Decimal(12, 2)             // total market value for the lot
+  gradedCert      String?
+  population      String?
+  source          String?
+  status          CardStatus      @default(HOLDING)
+  collection      CollectionKind  @default(BUSINESS)
+  location        String?         // freeform: "at PSA", "show box", ...
+  paymentMethod   String?
+  photoUrl        String?
+  notes           String?
+  lotId           String?
+  showId          Int?            // show it was bought at
+  receivedInTradeId Int?          // the trade this card came from, if any
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  user            User      @relation(fields: [userId], references: [id])
+  show            Show?     @relation(fields: [showId], references: [id], onDelete: SetNull)
+  disposal        Disposal?
+  receivedInTrade Trade?    @relation("TradeReceived", fields: [receivedInTradeId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
+  @@index([userId, collection])
+  @@index([userId, gradedCert])
+}
+
+model Disposal {
+  id            Int          @id @default(autoincrement())
+  userId        String
+  cardId        Int          @unique
+  date          DateTime     @db.Date
+  type          DisposalType
+  proceeds      Decimal      @db.Decimal(12, 2) // sale: cash received. trade: FMV received + cash received - cash paid
+  costBasis     Decimal      @db.Decimal(12, 2)
+  realizedPl    Decimal      @db.Decimal(12, 2) // always proceeds - costBasis; recomputed on every write
+  counterparty  String?
+  venue         String?
+  paymentMethod String?
+  salesTax      Decimal?     @db.Decimal(12, 2)
+  taxRemittedBy TaxRemitter?
+  cashPaid      Decimal?     @db.Decimal(12, 2)
+  cashReceived  Decimal?     @db.Decimal(12, 2)
+  notes         String?
+  showId        Int?
+  tradeId       Int?         // for TRADE disposals: the trade this card was given up in
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  user  User          @relation(fields: [userId], references: [id])
+  card  InventoryCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  show  Show?         @relation(fields: [showId], references: [id], onDelete: SetNull)
+  trade Trade?        @relation(fields: [tradeId], references: [id], onDelete: SetNull)
+
+  @@index([userId, date])
+}
+
+// One trade: the card(s) given up (Disposal rows, type TRADE, with tradeId),
+// the cash either way (on those disposals), and the card(s) received
+// (InventoryCard.receivedInTradeId). Lets the cash view carry a trade's cost
+// into what you received and realize gain only when those cards sell.
+model Trade {
+  id           Int      @id @default(autoincrement())
+  userId       String
+  date         DateTime @db.Date
+  counterparty String?
+  notes        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user     User            @relation(fields: [userId], references: [id])
+  given    Disposal[]
+  received InventoryCard[] @relation("TradeReceived")
+
+  @@index([userId, date])
+}
+
+model Expense {
+  id            Int      @id @default(autoincrement())
+  userId        String
+  date          DateTime @db.Date
+  category      String   @default("supplies")
+  description   String?
+  amount        Decimal  @db.Decimal(12, 2)
+  paymentMethod String?
+  showId        Int?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user User  @relation(fields: [userId], references: [id])
+  show Show? @relation(fields: [showId], references: [id], onDelete: SetNull)
+
+  @@index([userId, date])
+}
+
+model Show {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  name      String
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date
+  // Real money for the show (from your bank/budget, entered by hand): what
+  // you brought home vs. spent (table fee, cash buys). Separate from the
+  // card-based P&L, which is sale price minus each card's cost.
+  cashIn    Decimal? @db.Decimal(12, 2)
+  cashOut   Decimal? @db.Decimal(12, 2)
+  cashNotes String?
+  createdAt DateTime @default(now())
+
+  user      User            @relation(fields: [userId], references: [id])
+  purchases InventoryCard[]
+  disposals Disposal[]
+  expenses  Expense[]
+
+  @@unique([userId, name])
+}
+
+model ActivityLog {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  entity    String   // InventoryCard | Disposal | Expense | Show
+  entityId  Int
+  action    String   // create | update | delete
+  before    Json?
+  after     Json?
+  source    String   // web | discord | import | reconcile | service
+  summary   String
+  batchId   String?  // groups multi-row actions (trade, lot buy, reconcile apply) for one-step undo
+  undoneAt  DateTime?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([batchId])
+}
+
+model ValueSnapshot {
+  id            Int            @id @default(autoincrement())
+  userId        String
+  date          DateTime       @db.Date
+  collection    CollectionKind
+  holdingsCount Int
+  costBasis     Decimal        @db.Decimal(12, 2)
+  marketValue   Decimal        @db.Decimal(12, 2)
+  createdAt     DateTime       @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@unique([userId, date, collection])
+}
+
+// Two-way Google Sheet sync. The baselines are exactly what was last written
+// to the Sheet, so a cell that differs from its baseline is a user edit in the
+// Sheet (pulled into the ledger) rather than a stale value.
+model SheetSyncState {
+  userId            String    @id
+  inventoryBaseline Json?
+  salesBaseline     Json?
+  lastSyncedAt      DateTime?
+  lastStatus        String?   // ok | error | skipped
+  lastError         String?
+  lastResult        Json?
+  syncLockUntil     DateTime? // lease so two syncs never run at once
+  dirty             Boolean   @default(false) // a change arrived mid-sync; run again
+  updatedAt         DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+}
+
+model ReconcileRun {
+  id         Int             @id @default(autoincrement())
+  userId     String
+  kind       String          // collection | sold
+  fileName   String
+  collection CollectionKind
+  status     String          @default("PENDING") // PENDING | APPLIED | DISCARDED
+  summary    Json
+  diff       Json
+  applied    Json?
+  batchId    String?
+  createdAt  DateTime        @default(now())
+  appliedAt  DateTime?
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+}
+
+model WalletTransaction {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String   // DEPOSIT | WITHDRAW | TRADE_OPEN | TRADE_CLOSE
+  amount    Decimal  @db.Decimal(12, 2)
+  method    String?  // SIMULATED (paper trading only — no real payment methods)
+  notes     String?
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id])
+}
+
+model Sport {
+  id      String   @id @default(cuid())
+  name    String   @unique
+  players Player[]
+  cards   Card[]
+  teams   Team[]
+}
+
+model Team {
+  id      String  @id @default(cuid())
+  name    String
+  sportId String
+  sport   Sport   @relation(fields: [sportId], references: [id])
+  players Player[]
+  cards   Card[]
+
+  @@unique([name, sportId])
+}
+
+model Player {
+  id           String  @id @default(cuid())
+  name         String
+  sportId      String
+  teamId       String?
+  position     String?
+  espnId       String?
+  isActive     Boolean @default(true)
+  sport        Sport   @relation(fields: [sportId], references: [id])
+  team         Team?   @relation(fields: [teamId], references: [id])
+
+  cards             Card[]
+  flagshipCards     FlagshipCard[]
+  marketSales       MarketSale[]
+  performanceSnaps  PlayerPerformanceSnapshot[]
+  modelSignals      ModelSignal[]
+  watchlistItems    WatchlistItem[]
+  portfolio         PortfolioEntry[]
+  trades            SimulatedTrade[]
+  opportunities     OpportunitySignal[]
+}
+
+model Card {
+  id           String  @id @default(cuid())
+  playerId     String
+  sportId      String
+  teamId       String?
+  year         Int
+  setName      String
+  cardNumber   String?
+  parallel     String?
+  gradeCompany String?
+  grade        String?
+  serialNumber String?
+  isFlagship   Boolean @default(false)
+  player       Player  @relation(fields: [playerId], references: [id])
+  sport        Sport   @relation(fields: [sportId], references: [id])
+  team         Team?   @relation(fields: [teamId], references: [id])
+
+  portfolio      PortfolioEntry[]
+  flagshipCard   FlagshipCard?
+  marketSales    MarketSale[]
+  priceSnapshots PriceSnapshot[]
+  opportunities  OpportunitySignal[]
+}
+
+model PortfolioEntry {
+  id            String    @id @default(cuid())
+  userId        String
+  cardId        String
+  playerId      String
+  quantity      Int       @default(1)
+  purchasePrice Float
+  purchaseDate  DateTime?
+  currentValue  Float?
+  imageUrl      String?
+  psaCert       String?
+  notes         String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  user          User      @relation(fields: [userId], references: [id])
+  card          Card      @relation(fields: [cardId], references: [id])
+  player        Player    @relation(fields: [playerId], references: [id])
+
+  transactions   Transaction[]
+  priceSnapshots PriceSnapshot[]
+}
+
+model Transaction {
+  id          String          @id @default(cuid())
+  userId      String
+  portfolioId String?
+  type        String
+  price       Float
+  quantity    Int
+  date        DateTime
+  notes       String?
+  user        User            @relation(fields: [userId], references: [id])
+  portfolio   PortfolioEntry? @relation(fields: [portfolioId], references: [id])
+}
+
+model Watchlist {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String
+  description String?
+  type        String   @default("PLAYER")
+  createdAt   DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id])
+  items       WatchlistItem[]
+}
+
+model WatchlistItem {
+  id             String    @id @default(cuid())
+  watchlistId    String
+  playerId       String?
+  notes          String?
+  targetBuyPrice Float?
+  riskRating     String?
+  priority       Int       @default(0)
+  targetCards    String?
+  watchlist      Watchlist @relation(fields: [watchlistId], references: [id], onDelete: Cascade)
+  player         Player?   @relation(fields: [playerId], references: [id])
+  alerts         Alert[]
+}
+
+// A live eBay listing that matched a watchlist item's target price (or
+// scored as a significant regression-model discount) at scan time. Scans
+// are triggered on demand via POST /api/alerts/scan (see docs/DECISIONS.md
+// for why this isn't a background cron job in the current MVP).
+model Alert {
+  id                  String        @id @default(cuid())
+  userId              String
+  watchlistItemId     String
+  externalListingId   String?
+  listingTitle        String
+  listingUrl          String?
+  listingImageUrl     String?
+  listingPrice        Float
+  fairValueEstimate   Float?
+  discountPct         Float?
+  buyingOptions       String?
+  isAuction           Boolean       @default(false)
+  seenAt              DateTime?
+  dismissedAt         DateTime?
+  createdAt           DateTime      @default(now())
+  user                User          @relation(fields: [userId], references: [id])
+  watchlistItem       WatchlistItem @relation(fields: [watchlistItemId], references: [id], onDelete: Cascade)
+
+  // One alert per (watchlist item, listing) — re-scanning is safe to rerun.
+  @@unique([watchlistItemId, externalListingId])
+}
+
+model MarketSale {
+  id        String   @id @default(cuid())
+  cardId    String?
+  playerId  String
+  source    String   @default("EBAY")
+  price     Float
+  saleDate  DateTime
+  title     String?
+  url       String?
+  imageUrl  String?
+  grade     String?
+  cardType  String?
+  createdAt DateTime @default(now())
+  player    Player   @relation(fields: [playerId], references: [id])
+  card      Card?    @relation(fields: [cardId], references: [id])
+}
+
+model FlagshipCard {
+  id       String  @id @default(cuid())
+  playerId String
+  cardId   String? @unique
+  type     String
+  label    String
+  priority Int     @default(0)
+  notes    String?
+  player   Player  @relation(fields: [playerId], references: [id])
+  card     Card?   @relation(fields: [cardId], references: [id])
+}
+
+model PriceSnapshot {
+  id          String          @id @default(cuid())
+  cardId      String?
+  portfolioId String?
+  playerId    String?
+  cardType    String?
+  date        DateTime        @default(now())
+  avgPrice    Float?
+  medianPrice Float?
+  minPrice    Float?
+  maxPrice    Float?
+  saleCount   Int?
+  card        Card?           @relation(fields: [cardId], references: [id])
+  portfolio   PortfolioEntry? @relation(fields: [portfolioId], references: [id])
+}
+
+model OpportunitySignal {
+  id             String   @id @default(cuid())
+  cardId         String?
+  playerId       String
+  type           String
+  signal         String
+  description    String
+  spread         Float?
+  confidence     Float?
+  flagshipCardId String?
+  createdAt      DateTime @default(now())
+  expiresAt      DateTime?
+  card           Card?    @relation(fields: [cardId], references: [id])
+  player         Player   @relation(fields: [playerId], references: [id])
+}
+
+model PlayerPerformanceSnapshot {
+  id           String   @id @default(cuid())
+  playerId     String
+  date         DateTime @default(now())
+  perfScore    Float?
+  perfTrend    Float?
+  stats        Json?
+  injuryStatus String?
+  source       String   @default("ESPN")
+  player       Player   @relation(fields: [playerId], references: [id])
+}
+
+model ModelSignal {
+  id              String   @id @default(cuid())
+  playerId        String
+  cardType        String?
+  signal          String
+  confidence      Float
+  explanation     String
+  suggestedAction String
+  priceTrend7d    Float?
+  priceTrend30d   Float?
+  perfScore       Float?
+  perfTrend       Float?
+  salesVolume     Int?
+  createdAt       DateTime @default(now())
+  player          Player   @relation(fields: [playerId], references: [id])
+}
+
+model SimulatedTrade {
+  id           String    @id @default(cuid())
+  userId       String
+  playerId     String?
+  cardType     String?
+  direction    String
+  entryPrice   Float
+  currentPrice Float?
+  exitPrice    Float?
+  quantity     Float
+  status       String    @default("OPEN")
+  openedAt     DateTime  @default(now())
+  closedAt     DateTime?
+  realizedPnl  Float?
+  notes        String?
+  user         User      @relation(fields: [userId], references: [id])
+  player       Player?   @relation(fields: [playerId], references: [id])
+}
+
+// ── Photos, sheets, market history, daily report (2026-12) ──
+
+// cardId is deliberately NOT a foreign key: deleting a card keeps its photos,
+// so undoing the delete (same card id) brings them back.
+model CardPhoto {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  cardId    Int
+  side      String   @default("front") // front | back | other
+  mime      String   @default("image/jpeg")
+  data      Bytes    // ~1200px JPEG
+  thumb     Bytes    // ~240px JPEG
+  createdAt DateTime @default(now())
+
+  @@index([userId, cardId])
+}
+
+// The owner's own spreadsheets, parsed: "lots" (Lots.xlsx) and "budget"
+// (Card Purchases Download.xlsx). The newest of each kind is the current one.
+model SheetImport {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  kind      String
+  fileName  String
+  data      Json
+  createdAt DateTime @default(now())
+
+  @@index([userId, kind, createdAt])
+}
+
+// What a card was worth on a date, from Card Ladder exports. `key` is the
+// cert number, or name|date bought for raw cards.
+model CardValuePoint {
+  id       Int      @id @default(autoincrement())
+  userId   String
+  key      String
+  cardName String
+  subject  String?
+  category String?
+  date     DateTime @db.Date
+  value    Decimal  @db.Decimal(12, 2)
+
+  @@unique([userId, key, date])
+  @@index([userId, date])
+}
+
+// A card or player to watch for on eBay.
+model BuyTarget {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  query     String
+  maxPrice  Decimal  @db.Decimal(12, 2)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// "I've looked at this, stop asking": e.g. kind "cash-sale", ref = disposal id.
+model Dismissal {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  kind      String
+  ref       String
+  createdAt DateTime @default(now())
+
+  @@unique([userId, kind, ref])
+}
+
+model DailyReport {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  date      DateTime @db.Date
+  data      Json
+  sent      Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date])
+}
+
+// Cash carried at a show. Its own table so undoing an old Show edit still works.
+model ShowCash {
+  showId    Int      @id
+  userId    String
+  startCash Decimal? @db.Decimal(12, 2)
+  endCash   Decimal? @db.Decimal(12, 2)
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
